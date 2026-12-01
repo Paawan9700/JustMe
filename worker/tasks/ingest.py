@@ -30,17 +30,20 @@ Failures raise IngestError with a user-facing message. The caller
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import os
+import subprocess
+import sys
 import tempfile
 import time
+from collections import deque
 from pathlib import Path
-from typing import Any
-
-import yt_dlp
+from typing import Any, Callable
 
 from worker.db import get_db
 from worker.state import progress, transition
+from worker.utils import ytdlp_runner
 from worker.utils.storage import upload_file
 from shared.constants import (
     JobStatus,
@@ -55,6 +58,12 @@ logger = logging.getLogger(__name__)
 # every subsequent yt-dlp call in this worker process. We can't put cookies
 # in job_dir because _extract_info() runs *before* job_dir is even created.
 _COOKIES_FILE_PATH: str | None = None
+
+# yt-dlp runs in its own interpreter (see worker/utils/ytdlp_runner.py for
+# why). modal_app.py builds this Python 3.11 venv; anywhere it doesn't exist
+# (local dev, the legacy Celery/Docker worker) we fall back to the current
+# interpreter, which then needs yt-dlp installed as before.
+_YTDLP_PYTHON_DEFAULT = "/opt/ytdlp/bin/python"
 
 
 class IngestError(Exception):
@@ -110,11 +119,9 @@ def download_video(job_id: str, youtube_url: str, job_dir: Path) -> Path:
     state = {"last_pct": 0.0, "last_t": 0.0}
 
     def _hook(d: dict[str, Any]) -> None:
-        # Called by yt-dlp throughout the download. We throttle Mongo
-        # writes to either every 5% or every 2s, whichever comes first,
-        # so high-bandwidth downloads don't hammer the DB.
-        if d.get("status") != "downloading":
-            return
+        # Called with the runner's progress lines throughout the download.
+        # We throttle Mongo writes to either every 5% or every 2s, whichever
+        # comes first, so high-bandwidth downloads don't hammer the DB.
         total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
         done = d.get("downloaded_bytes") or 0
         if total <= 0:
@@ -146,7 +153,6 @@ def download_video(job_id: str, youtube_url: str, job_dir: Path) -> Path:
         "continue_dl": True,
         "retries": 3,
         "fragment_retries": 3,
-        "progress_hooks": [_hook],
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
@@ -166,11 +172,7 @@ def download_video(job_id: str, youtube_url: str, job_dir: Path) -> Path:
     _maybe_add_proxy(ydl_opts)
     _maybe_add_cookies(ydl_opts)
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.extract_info(youtube_url, download=True)
-    except yt_dlp.utils.DownloadError as exc:
-        raise IngestError(*_map_ytdlp_error(str(exc))) from exc
+    _run_ytdlp(youtube_url, ydl_opts, download=True, on_progress=_hook)
 
     # ---- 3. Find the produced file --------------------------------------
     # With merge_output_format=mp4 yt-dlp should land on source.mp4.
@@ -331,11 +333,79 @@ def _extract_info(youtube_url: str) -> dict[str, Any]:
     _maybe_add_proxy(ydl_opts)
     _maybe_add_cookies(ydl_opts)
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            return ydl.extract_info(youtube_url, download=False)
-    except yt_dlp.utils.DownloadError as exc:
-        raise IngestError(*_map_ytdlp_error(str(exc))) from exc
+    return _run_ytdlp(youtube_url, ydl_opts, download=False) or {}
+
+
+def _ytdlp_python() -> str:
+    """Interpreter that runs yt-dlp: YTDLP_PYTHON, else the image's venv, else ours."""
+    configured = os.environ.get("YTDLP_PYTHON", "").strip()
+    if configured:
+        return configured
+    if Path(_YTDLP_PYTHON_DEFAULT).exists():
+        return _YTDLP_PYTHON_DEFAULT
+    return sys.executable
+
+
+def _run_ytdlp(
+    youtube_url: str,
+    ydl_opts: dict[str, Any],
+    *,
+    download: bool,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any] | None:
+    """
+    Run yt-dlp with `ydl_opts` in its own interpreter (ytdlp_runner.py).
+
+    Returns the sanitized info dict for a metadata probe, None for a download.
+    A yt-dlp failure raises IngestError via _map_ytdlp_error, exactly as the
+    in-process DownloadError did, so the error codes users see are unchanged.
+    """
+    cmd = [_ytdlp_python(), "-I", ytdlp_runner.__file__]
+    request = json.dumps({"url": youtube_url, "opts": ydl_opts, "download": download})
+
+    # stderr goes to a temp file, not a pipe: yt-dlp can log a lot and a full
+    # pipe would block it while we're reading stdout.
+    with tempfile.TemporaryFile(mode="w+") as err_file:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=err_file,
+            text=True,
+        )
+        info: dict[str, Any] | None = None
+        error: str | None = None
+        try:
+            proc.stdin.write(request)
+            proc.stdin.close()
+            for line in proc.stdout:
+                if not line.startswith(ytdlp_runner.PREFIX):
+                    continue
+                msg = json.loads(line[len(ytdlp_runner.PREFIX):])
+                if "progress" in msg:
+                    if on_progress is not None:
+                        on_progress(msg["progress"])
+                elif "info" in msg:
+                    info = msg["info"]
+                elif "error" in msg:
+                    error = msg["error"]
+            returncode = proc.wait()
+        finally:
+            # On SoftTimeLimitExceeded (or any other exception) don't leave
+            # the download running behind us.
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+        if error is None and returncode != 0:
+            err_file.seek(0)
+            tail = "".join(deque(err_file, maxlen=5)).strip()
+            logger.warning("ingest: yt-dlp runner exited %d: %s", returncode, tail)
+            error = tail or f"yt-dlp exited with code {returncode}"
+
+    if error is not None:
+        raise IngestError(*_map_ytdlp_error(error))
+    return info
 
 
 def _map_ytdlp_error(msg: str) -> tuple[str, str]:

@@ -123,6 +123,23 @@ image = (
         "python -m nltk.downloader -d /usr/local/share/nltk_data punkt punkt_tab "
         "|| /opt/conda/bin/python -m nltk.downloader -d /usr/local/share/nltk_data punkt punkt_tab"
     )
+    # yt-dlp gets its OWN Python 3.11 venv at /opt/ytdlp, which ingest.py runs
+    # as a subprocess (worker/utils/ytdlp_runner.py). yt-dlp >= 2026.10.26
+    # requires Python 3.11 but the ML stack above runs on the base image's
+    # 3.10, and moving that stack would reinstall torch/pyannote unpinned.
+    # 2026-12-01: YouTube began requiring a GVS PO token for android_vr
+    # formats; 2026.07.04 still picked them (403 on every download) and the
+    # last 3.10-compatible release, 2026.10.21, 403s on its fallback too.
+    # Kept after the ML layers so bumping these floors rebuilds only this step
+    # — bump HERE (not requirements.txt) the next time YouTube breaks yt-dlp.
+    .run_commands(
+        "python -m pip install --no-cache-dir uv && "
+        "UV_PYTHON_INSTALL_DIR=/opt/uv-python uv venv --python 3.11 "
+        "--python-preference only-managed /opt/ytdlp && "
+        "uv pip install --no-cache --python /opt/ytdlp/bin/python "
+        "'yt-dlp>=2026.11.23' 'yt-dlp-ejs>=0.8.0' && "
+        "/opt/ytdlp/bin/python -m yt_dlp --version"
+    )
     # Route every model cache to the shared Volume mounted at /cache:
     # HF_HOME covers faster-whisper + pyannote (diarization, VAD, reclaim's
     # embedder); TORCH_HOME covers the wav2vec2 align model (torch.hub).
