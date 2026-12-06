@@ -91,18 +91,24 @@ def progress(
     db.jobs.update_one({"job_id": job_id}, {"$set": set_doc})
 
 
-def fail(job_id: str, code: str, message: str) -> None:
+def fail(job_id: str, code: str, message: str, raw: str | None = None) -> None:
     """
     Mark a job FAILED with a user-facing error message. Always succeeds
     regardless of current status (ANY -> FAILED is legal).
+
+    `raw` (e.g. yt-dlp's own error text) is stored as error.raw for
+    diagnosis only; the API's JobError model doesn't expose it.
     """
+    error = {"code": code, "message": message}
+    if raw:
+        error["raw"] = raw
     db = get_db()
     db.jobs.update_one(
         {"job_id": job_id},
         {
             "$set": {
                 "status": "FAILED",
-                "error": {"code": code, "message": message},
+                "error": error,
                 "progress.message": message,
                 "updated_at": datetime.now(timezone.utc),
             }

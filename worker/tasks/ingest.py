@@ -15,8 +15,8 @@ Responsibilities:
      Completed past livestreams (is_live=False OR was_live=True) are
      allowed normally.
   2. Persist video_title and duration_sec on the job document.
-  3. Download with bestvideo<=720p + bestaudio, merge to mp4, retries=3,
-     resume enabled, progress hook -> throttled Mongo writes.
+  3. Download <=360p video + a small speech-quality audio stream, merge to
+     mp4, retries=3, resume enabled, progress hook -> throttled Mongo writes.
   4. Upload the mp4 to R2 (key: shared.constants.r2_key_source_video).
      Persist artifacts.source_video_key.
   5. Return the local Path of the downloaded video (caller passes it to
@@ -33,6 +33,7 @@ import base64
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -65,14 +66,40 @@ _COOKIES_FILE_PATH: str | None = None
 # interpreter, which then needs yt-dlp installed as before.
 _YTDLP_PYTHON_DEFAULT = "/opt/ytdlp/bin/python"
 
+# Every media byte flows through the proxy (YouTube binds the signed CDN URL
+# to the proxy IP, so we can't download direct), so download as little as
+# the pipeline needs: 360p video for the final cut, and a speech-quality
+# audio stream — diarization downsamples to 16 kHz mono anyway. Measured on a
+# 3 h show (2026-12-06): 134 (360p avc1) 299 MiB + 250 (opus 65k) 84 MiB,
+# versus 664 MiB for the muxed format 18 that our old player_client list
+# forced. [protocol=https] skips the HLS copies of the same streams, which
+# are ~3x bigger. avc1 is the safest codec to merge into mp4. The final
+# "best" is the muxed format 18 (YouTube serves no higher muxed format); it
+# catches e.g. vertical videos, whose 360p rendition is 640 px tall.
+_VIDEO_360 = "bestvideo[height<=360][vcodec^=avc1][protocol=https]"
+_FORMAT = "/".join([
+    f"{_VIDEO_360}+bestaudio[acodec=opus][abr<=80][protocol=https]",
+    f"{_VIDEO_360}+bestaudio[abr<=80][protocol=https]",
+    "bestvideo[height<=360][protocol=https]+bestaudio[protocol=https]",
+    "best[height<=360]",
+    "best",
+])
+
 
 class IngestError(Exception):
-    """User-facing ingest failure. `code` matches job.error.code."""
+    """
+    User-facing ingest failure. `code` matches job.error.code.
 
-    def __init__(self, code: str, message: str):
+    `raw` is yt-dlp's own error text, when there is one. It's saved on the job
+    as error.raw for diagnosis; the API's JobError model drops it, so users
+    never see it.
+    """
+
+    def __init__(self, code: str, message: str, raw: str | None = None):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.raw = raw
 
 
 # ---------------------------------------------------------------------------
@@ -116,7 +143,7 @@ def download_video(job_id: str, youtube_url: str, job_dir: Path) -> Path:
 
     # ---- 2. Download with progress hook ---------------------------------
     out_template = str(job_dir / "source.%(ext)s")
-    state = {"last_pct": 0.0, "last_t": 0.0}
+    state = {"last_pct": 2.0, "last_t": 0.0}  # 2% = the "Downloading: <title>" write above
 
     def _hook(d: dict[str, Any]) -> None:
         # Called with the runner's progress lines throughout the download.
@@ -126,8 +153,11 @@ def download_video(job_id: str, youtube_url: str, job_dir: Path) -> Path:
         done = d.get("downloaded_bytes") or 0
         if total <= 0:
             return
-        # Cap at 99% during download; we'll set 100% after upload.
-        pct = min(99.0, (done / total) * 100.0)
+        # Cap at 99% during download; we'll set 100% after upload. The
+        # video and audio streams download one after the other, each
+        # reporting its own 0-100%, so never move the bar backwards: it
+        # holds near 99% while the (much smaller) audio part runs.
+        pct = max(state["last_pct"], min(99.0, (done / total) * 100.0))
         now = time.time()
         if pct - state["last_pct"] >= 5.0 or (now - state["last_t"]) > 2.0:
             try:
@@ -141,13 +171,7 @@ def download_video(job_id: str, youtube_url: str, job_dir: Path) -> Path:
             state["last_t"] = now
 
     ydl_opts: dict[str, Any] = {
-        # Capped at 360p on purpose: every media byte flows through the
-        # residential proxy (YouTube binds the signed CDN URL to the proxy
-        # IP, so we can't download direct), and diarization only needs the
-        # audio — video is just for the final cut. All fallbacks are also
-        # height-capped so a job can never silently pull full-res and blow
-        # the proxy bandwidth budget.
-        "format": "bestvideo[height<=360]+bestaudio/best[height<=360]/best",
+        "format": _FORMAT,
         "outtmpl": out_template,
         "merge_output_format": "mp4",
         "continue_dl": True,
@@ -157,17 +181,12 @@ def download_video(job_id: str, youtube_url: str, job_dir: Path) -> Path:
         "no_warnings": True,
         "noprogress": True,
         "noplaylist": True,
-        # YouTube (late-2025/2026) forces SABR + PO Tokens. Clients that
-        # require a PO Token (ios/android/mweb/web/...) return only
-        # storyboard images on datacenter IPs -> "Requested format is not
-        # available". The clients below do NOT need a PO Token and still
-        # return real media when cookies are attached. Order matters:
-        # yt-dlp tries each in turn.
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["tv", "web_embedded", "android_vr"],
-            }
-        },
+        # No "player_client" override: yt-dlp's default clients are re-tuned
+        # almost every release as YouTube changes (2026.11.23, 2026.12.06),
+        # while a hardcoded list goes stale. Ours (tv, web_embedded,
+        # android_vr) was broken by 2026-12: android_vr 403s, web_embedded
+        # needs a PO token, tv returns DRM formats. The defaults also offer
+        # the separate DASH audio/video streams without a PO token.
     }
     _maybe_add_proxy(ydl_opts)
     _maybe_add_cookies(ydl_opts)
@@ -322,13 +341,8 @@ def _extract_info(youtube_url: str) -> dict[str, Any]:
         "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
-        # Same no-PO-Token clients as the download path — see ydl_opts in
-        # download_video() for why these clients are preferred.
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["tv", "web_embedded", "android_vr"],
-            }
-        },
+        # yt-dlp's default clients, like the download — see ydl_opts in
+        # download_video().
     }
     _maybe_add_proxy(ydl_opts)
     _maybe_add_cookies(ydl_opts)
@@ -404,28 +418,89 @@ def _run_ytdlp(
             error = tail or f"yt-dlp exited with code {returncode}"
 
     if error is not None:
-        raise IngestError(*_map_ytdlp_error(error))
+        raw = _scrub_proxy_credentials(error)[:_RAW_ERROR_MAX_CHARS]
+        logger.warning("ingest: yt-dlp failed: %s", raw)
+        raise IngestError(*_map_ytdlp_error(error), raw=raw)
     return info
+
+
+_RAW_ERROR_MAX_CHARS = 2000
+
+
+def _scrub_proxy_credentials(text: str) -> str:
+    """Mask user:pass in any URL, in case an error message echoes the proxy URL."""
+    return re.sub(r"(\w+://)[^\s/@:]+:[^\s/@]+@", r"\1***@", text)
+
+
+# Error buckets, in the order _map_ytdlp_error checks them. Order matters:
+#   * The proxy refusing us ("Tunnel connection failed: 403") goes before the
+#     YouTube block bucket, which matches any "HTTP Error 403".
+#   * The block bucket goes before the video-state buckets: the bot wall says
+#     "Sign in to confirm you're not a bot" and the rate limit says "This
+#     content isn't available, try again later", which the old keyword
+#     checks reported as PRIVATE and UNAVAILABLE.
+#   * Copyright and region go before "unavailable": YouTube words both as
+#     "Video unavailable. ...".
+# Phrases are matched against the lowercased message and are YouTube's / yt-dlp's
+# own wording (yt_dlp/extractor/youtube/_video.py), never bare words — the old
+# check for "age" also matched "page" and "webpage".
+_NETWORK_ERRORS = (
+    "unable to connect to proxy", "tunnel connection failed", "proxyerror",
+    "proxy authentication required",
+    "timed out", "connection reset", "connection aborted", "connection refused",
+    "remote end closed connection", "incompleteread",
+    "temporary failure in name resolution", "eof occurred in violation of protocol",
+    "http error 500", "http error 502", "http error 503", "http error 504",
+)
+_YOUTUBE_BLOCKS = (
+    "not a bot", "captcha", "rate-limited", "try again later",
+    "http error 403", "http error 429", "too many requests",
+)
+_AGE_RESTRICTED = ("confirm your age", "age-restricted", "inappropriate for some users")
+_MEMBERS_ONLY = (
+    "members-only", "members only", "join this channel", "available to this channel's members",
+)
+_NOT_STARTED = ("live event will begin", "premieres in")
+_REGION_BLOCKED = (
+    "not made this video available in your country", "not available in your country",
+    "not available from your location", "geo restriction", "geo-restricted",
+)
+_UNAVAILABLE = (
+    "video unavailable", "has been removed", "removed by the uploader",
+    "no longer available", "has been terminated", "isn't available", "is not available",
+)
 
 
 def _map_ytdlp_error(msg: str) -> tuple[str, str]:
     """Translate yt-dlp's stringly-typed errors into user-facing messages."""
     lower = msg.lower()
-    if "private" in lower or "sign in" in lower:
-        return "PRIVATE", "This video is private or requires sign-in."
-    if "members-only" in lower or "members only" in lower:
-        return "MEMBERS_ONLY", "This video is for channel members only."
-    if "age" in lower and "confirm" in lower:
+
+    def _has(phrases: tuple[str, ...]) -> bool:
+        return any(p in lower for p in phrases)
+
+    if _has(_NETWORK_ERRORS):
+        return "NETWORK_ERROR", "A temporary network problem interrupted the download. Please try again in a few minutes."
+    if _has(_YOUTUBE_BLOCKS):
+        return "YOUTUBE_BLOCKED", "YouTube is temporarily blocking our downloads. This isn't a problem with your video. Please try again later."
+    if _has(_AGE_RESTRICTED):
         return "AGE_RESTRICTED", "This video is age-restricted."
+    if "private video" in lower or "video is private" in lower:
+        return "PRIVATE", "This video is private."
+    if _has(_MEMBERS_ONLY):
+        return "MEMBERS_ONLY", "This video is for channel members only."
+    if "sign in" in lower:
+        return "LOGIN_REQUIRED", "This video can only be watched when signed in to YouTube."
+    if _has(_NOT_STARTED):
+        return "NOT_STARTED", "This video hasn't aired yet (an upcoming premiere or live stream). Please try again after it has finished."
     if "requested format is not available" in lower:
         return "DOWNLOAD_FAILED", "Could not download video: no suitable format found. Try a different video."
-    if "unavailable" in lower or "has been removed" in lower or "removed by the user" in lower or "isn't available" in lower or "is not available" in lower:
-        return "UNAVAILABLE", "This video is unavailable or has been removed."
     if "copyright" in lower:
         return "COPYRIGHT", "This video is blocked for copyright reasons."
-    if "region" in lower and ("block" in lower or "not available" in lower):
+    if _has(_REGION_BLOCKED):
         return "REGION_BLOCKED", "This video is not available in our region."
+    if _has(_UNAVAILABLE):
+        return "UNAVAILABLE", "This video is unavailable or has been removed."
     # Fallback — keep the raw message short for the user.
-    return "DOWNLOAD_FAILED", f"Could not download video: {msg[:200]}"
+    return "DOWNLOAD_FAILED", f"Could not download video: {msg.removeprefix('ERROR: ')[:200]}"
 
 

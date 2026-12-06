@@ -284,7 +284,7 @@ def run_process_video(job_id: str) -> dict[str, Any]:
 
     except ingest_task.IngestError as exc:
         logger.warning("process_video[%s] ingest failed: %s", job_id, exc.message)
-        fail(job_id, exc.code, exc.message)
+        fail(job_id, exc.code, exc.message, raw=exc.raw)
         return {"ok": False, "code": exc.code, "reason": exc.message}
 
     except audio_task.AudioExtractionError as exc:
