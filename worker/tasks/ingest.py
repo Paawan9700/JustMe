@@ -23,6 +23,9 @@ Responsibilities:
      the audio task and is responsible for cleanup at the end of the
      pipeline).
 
+Steps 1-3 hold a proxy lease (worker/utils/proxy_pool.py): one download per
+proxy IP at a time, and a job waits while every proxy is busy.
+
 Failures raise IngestError with a user-facing message. The caller
 (process_video in dummy.py) catches it and marks the job FAILED.
 """
@@ -44,7 +47,7 @@ from typing import Any, Callable
 
 from worker.db import get_db
 from worker.state import progress, transition
-from worker.utils import ytdlp_runner
+from worker.utils import proxy_pool, ytdlp_runner
 from worker.utils.storage import upload_file
 from shared.constants import (
     JobStatus,
@@ -114,8 +117,60 @@ def download_video(job_id: str, youtube_url: str, job_dir: Path) -> Path:
         message="Starting download...",
     )
 
+    # One download per proxy IP at a time (worker/utils/proxy_pool.py). The
+    # lease covers everything that talks to YouTube, the metadata probe and
+    # the download, and is released before the R2 upload, which doesn't.
+    def _waiting() -> None:
+        progress(job_id, percent=0.0, message="Waiting for another download to finish...")
+
+    with proxy_pool.lease(job_id, on_wait=_waiting) as proxy_url:
+        title, duration_sec = _probe_and_download(job_id, youtube_url, job_dir, proxy_url)
+
+    # ---- 3. Find the produced file --------------------------------------
+    # With merge_output_format=mp4 yt-dlp should land on source.mp4.
+    # Fall back to whatever source.* exists, in case the merge step
+    # produced a different container.
+    local_path = job_dir / "source.mp4"
+    if not local_path.exists():
+        candidates = sorted(job_dir.glob("source.*"))
+        if not candidates:
+            raise IngestError(
+                "DOWNLOAD_FAILED",
+                "Download completed but no output file was produced.",
+            )
+        local_path = candidates[0]
+
+    # ---- 4. Upload to R2 ------------------------------------------------
+    progress(job_id, percent=99.0, message="Uploading to storage...")
+    r2_key = r2_key_source_video(job_id)
+    try:
+        upload_file(str(local_path), r2_key)
+    except Exception as exc:  # noqa: BLE001
+        raise IngestError("UPLOAD_FAILED", f"Could not upload to storage: {exc}") from exc
+
+    get_db().jobs.update_one(
+        {"job_id": job_id},
+        {"$set": {"artifacts.source_video_key": r2_key}},
+    )
+
+    progress(job_id, percent=100.0, message="Download complete")
+    try:
+        size_mb = local_path.stat().st_size / 1_000_000.0
+    except OSError:
+        size_mb = 0.0
+    logger.info(
+        "ingest[%s] downloaded %r (%.1fs duration, %.1f MB) -> %s",
+        job_id, title, duration_sec, size_mb, r2_key,
+    )
+    return local_path
+
+
+def _probe_and_download(
+    job_id: str, youtube_url: str, job_dir: Path, proxy_url: str | None,
+) -> tuple[str, int]:
+    """Steps 1-2: validate the video's metadata, then download it. Returns (title, duration_sec)."""
     # ---- 1. Metadata + validation ---------------------------------------
-    info = _extract_info(youtube_url)
+    info = _extract_info(youtube_url, proxy_url)
 
     if info.get("is_live") is True:
         raise IngestError("LIVE_STREAM", LIVE_STREAM_REJECT_MESSAGE)
@@ -188,48 +243,11 @@ def download_video(job_id: str, youtube_url: str, job_dir: Path) -> Path:
         # needs a PO token, tv returns DRM formats. The defaults also offer
         # the separate DASH audio/video streams without a PO token.
     }
-    _maybe_add_proxy(ydl_opts)
+    _maybe_add_proxy(ydl_opts, proxy_url)
     _maybe_add_cookies(ydl_opts)
 
     _run_ytdlp(youtube_url, ydl_opts, download=True, on_progress=_hook)
-
-    # ---- 3. Find the produced file --------------------------------------
-    # With merge_output_format=mp4 yt-dlp should land on source.mp4.
-    # Fall back to whatever source.* exists, in case the merge step
-    # produced a different container.
-    local_path = job_dir / "source.mp4"
-    if not local_path.exists():
-        candidates = sorted(job_dir.glob("source.*"))
-        if not candidates:
-            raise IngestError(
-                "DOWNLOAD_FAILED",
-                "Download completed but no output file was produced.",
-            )
-        local_path = candidates[0]
-
-    # ---- 4. Upload to R2 ------------------------------------------------
-    progress(job_id, percent=99.0, message="Uploading to storage...")
-    r2_key = r2_key_source_video(job_id)
-    try:
-        upload_file(str(local_path), r2_key)
-    except Exception as exc:  # noqa: BLE001
-        raise IngestError("UPLOAD_FAILED", f"Could not upload to storage: {exc}") from exc
-
-    db.jobs.update_one(
-        {"job_id": job_id},
-        {"$set": {"artifacts.source_video_key": r2_key}},
-    )
-
-    progress(job_id, percent=100.0, message="Download complete")
-    try:
-        size_mb = local_path.stat().st_size / 1_000_000.0
-    except OSError:
-        size_mb = 0.0
-    logger.info(
-        "ingest[%s] downloaded %r (%.1fs duration, %.1f MB) -> %s",
-        job_id, title, duration_sec, size_mb, r2_key,
-    )
-    return local_path
+    return title, duration_sec
 
 
 # ---------------------------------------------------------------------------
@@ -252,22 +270,22 @@ def resolve_max_video_hours(job_doc: dict[str, Any] | None, env_value: str | Non
         return 15
 
 
-def _maybe_add_proxy(ydl_opts: dict[str, Any]) -> None:
+def _maybe_add_proxy(ydl_opts: dict[str, Any], proxy_url: str | None) -> None:
     """
-    Inject a proxy into yt-dlp options if YOUTUBE_PROXY is set.
+    Route yt-dlp through `proxy_url`, the proxy this job leased from
+    YOUTUBE_PROXY (worker/utils/proxy_pool.py). None = no proxy configured.
 
     Modal/RunPod run on datacenter IPs that YouTube actively blocks.
     A residential proxy routes the request through a real home IP,
     bypassing bot detection entirely.
 
-    Set YOUTUBE_PROXY in your Modal secret to a URL like:
+    Set YOUTUBE_PROXY in your Modal secret to one URL, or several separated
+    by commas, like:
       http://user:pass@gate.smartproxy.com:10000
-      socks5://user:pass@proxy.brightdata.com:22225
+      socks5h://user:pass@proxy.brightdata.com:22225
     """
-    proxy_url = os.environ.get("YOUTUBE_PROXY", "").strip()
     if proxy_url:
         ydl_opts["proxy"] = proxy_url
-        logger.info("ingest: using proxy %s", proxy_url.split("@")[-1])
 
 
 def _maybe_add_cookies(ydl_opts: dict[str, Any]) -> None:
@@ -334,7 +352,7 @@ def _maybe_add_cookies(ydl_opts: dict[str, Any]) -> None:
     ydl_opts["cookiefile"] = _COOKIES_FILE_PATH
 
 
-def _extract_info(youtube_url: str) -> dict[str, Any]:
+def _extract_info(youtube_url: str, proxy_url: str | None) -> dict[str, Any]:
     """Metadata-only probe (no download)."""
     ydl_opts = {
         "quiet": True,
@@ -342,9 +360,9 @@ def _extract_info(youtube_url: str) -> dict[str, Any]:
         "noplaylist": True,
         "skip_download": True,
         # yt-dlp's default clients, like the download — see ydl_opts in
-        # download_video().
+        # _probe_and_download().
     }
-    _maybe_add_proxy(ydl_opts)
+    _maybe_add_proxy(ydl_opts, proxy_url)
     _maybe_add_cookies(ydl_opts)
 
     return _run_ytdlp(youtube_url, ydl_opts, download=False) or {}
