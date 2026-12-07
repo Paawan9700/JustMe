@@ -473,6 +473,10 @@ _NETWORK_ERRORS = (
 _YOUTUBE_BLOCKS = (
     "not a bot", "captcha", "rate-limited", "try again later",
     "http error 403", "http error 429", "too many requests",
+    # 2026-12 rewording of the bot wall: "Sign in to confirm you're human.
+    # This helps protect our community from bots." Without these it fell
+    # through to LOGIN_REQUIRED on its "sign in".
+    "you're human", "you’re human", "from bots",
 )
 _AGE_RESTRICTED = ("confirm your age", "age-restricted", "inappropriate for some users")
 _MEMBERS_ONLY = (

@@ -34,6 +34,16 @@ def test_bot_wall_is_a_block_not_private():
     assert code_for(msg) == "YOUTUBE_BLOCKED"
 
 
+def test_reworded_bot_wall_is_a_block_not_login():
+    # YouTube's 2026-12 wording; it was reported as LOGIN_REQUIRED.
+    for apostrophe in ("'", "’"):
+        msg = (
+            f"ERROR: [youtube] 96ZIxAM-fXQ: Sign in to confirm you{apostrophe}re human. This helps "
+            f"protect our community from bots. {_LOGIN_HINT}"
+        )
+        assert code_for(msg) == "YOUTUBE_BLOCKED", msg
+
+
 def test_rate_limit_is_a_block_not_unavailable():
     msg = (
         "ERROR: [youtube] abc: This content isn't available, try again later. The current "
