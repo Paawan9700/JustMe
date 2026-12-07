@@ -238,7 +238,10 @@ def _disarm_soft_timeout() -> None:
     # pipeline.py catches every app-level error and returns a dict. The
     # stage-skip predicates make a retry resume, not restart.
     retries=modal.Retries(max_retries=2, backoff_coefficient=1.0, initial_delay=60.0),
-    max_containers=2,      # spend guardrail: 2 parallel jobs, extras queue
+    # Spend guardrail: 3 parallel jobs, extras queue. Keep it <= the number
+    # of proxies in YOUTUBE_PROXY, or downloads wait for a free one
+    # (worker/utils/proxy_pool.py).
+    max_containers=3,
     volumes={"/cache": hf_cache},
 )
 def process_video(job_id: str) -> dict:
