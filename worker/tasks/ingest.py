@@ -24,7 +24,9 @@ Responsibilities:
      pipeline).
 
 Steps 1-3 hold a proxy lease (worker/utils/proxy_pool.py): one download per
-proxy IP at a time, and a job waits while every proxy is busy.
+proxy IP at a time, and a job waits while every proxy is busy. If YouTube
+blocks the proxy or it fails to connect, steps 1-3 run again on another
+proxy (_download_via_proxies), up to _MAX_PROXY_TRIES proxies in all.
 
 Failures raise IngestError with a user-facing message. The caller
 (process_video in dummy.py) catches it and marks the job FAILED.
@@ -88,6 +90,12 @@ _FORMAT = "/".join([
     "best",
 ])
 
+# Errors that are usually the proxy's fault, not the video's: retried on
+# another proxy. LOGIN_REQUIRED is left out on purpose — a video that really
+# needs a sign-in would fail on every proxy and rest them all.
+_PROXY_FAULTS = ("YOUTUBE_BLOCKED", "NETWORK_ERROR")
+_MAX_PROXY_TRIES = 3
+
 
 class IngestError(Exception):
     """
@@ -117,14 +125,7 @@ def download_video(job_id: str, youtube_url: str, job_dir: Path) -> Path:
         message="Starting download...",
     )
 
-    # One download per proxy IP at a time (worker/utils/proxy_pool.py). The
-    # lease covers everything that talks to YouTube, the metadata probe and
-    # the download, and is released before the R2 upload, which doesn't.
-    def _waiting() -> None:
-        progress(job_id, percent=0.0, message="Waiting for another download to finish...")
-
-    with proxy_pool.lease(job_id, on_wait=_waiting) as proxy_url:
-        title, duration_sec = _probe_and_download(job_id, youtube_url, job_dir, proxy_url)
+    title, duration_sec = _download_via_proxies(job_id, youtube_url, job_dir)
 
     # ---- 3. Find the produced file --------------------------------------
     # With merge_output_format=mp4 yt-dlp should land on source.mp4.
@@ -163,6 +164,40 @@ def download_video(job_id: str, youtube_url: str, job_dir: Path) -> Path:
         job_id, title, duration_sec, size_mb, r2_key,
     )
     return local_path
+
+
+def _download_via_proxies(job_id: str, youtube_url: str, job_dir: Path) -> tuple[str, int]:
+    """
+    Steps 1-3 under a proxy lease (worker/utils/proxy_pool.py): one download
+    per proxy IP at a time. The lease covers everything that talks to
+    YouTube, the metadata probe and the download, and is released before the
+    R2 upload, which doesn't.
+
+    On a _PROXY_FAULTS error, rest that proxy and start again on one this job
+    hasn't tried, up to _MAX_PROXY_TRIES proxies. A partial download is
+    resumed (continue_dl). Any other error is about the video: raised at once.
+    """
+    def _waiting() -> None:
+        progress(job_id, percent=0.0, message="Waiting for another download to finish...")
+
+    tries = min(_MAX_PROXY_TRIES, len(proxy_pool.configured_proxies()))
+    tried: list[str] = []
+    while True:
+        with proxy_pool.lease(job_id, on_wait=_waiting, avoid=tried) as proxy_url:
+            try:
+                return _probe_and_download(job_id, youtube_url, job_dir, proxy_url)
+            except IngestError as exc:
+                if proxy_url is None or exc.code not in _PROXY_FAULTS:
+                    raise
+                proxy_pool.cool_down(job_id, proxy_url)
+                tried.append(proxy_url)
+                if len(tried) >= tries:
+                    raise
+                logger.warning(
+                    "ingest[%s] %s; retrying on another proxy (%d of %d)",
+                    job_id, exc.code, len(tried) + 1, tries,
+                )
+        progress(job_id, percent=0.0, message="Retrying the download...")
 
 
 def _probe_and_download(
